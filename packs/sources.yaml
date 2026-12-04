@@ -1,0 +1,48 @@
+# Where each repo lives under SOURCES_DIR, and how its files map to public URLs.
+repos:
+  hummingbot-site:
+    git: https://github.com/hummingbot/hummingbot-site
+    url: mkdocs                 # docs/<path>.md -> https://hummingbot.org/<path>/
+    site: https://hummingbot.org
+    docs_dir: docs
+  condor:
+    git: https://github.com/hummingbot/condor
+    url: github
+  deploy:
+    git: https://github.com/hummingbot/deploy
+    url: github
+  hummingbot-api:
+    git: https://github.com/hummingbot/hummingbot-api
+    url: github
+
+# Everything search_docs / read_doc can reach, across all channels.
+corpus:
+  - hummingbot-site/docs/**/*.md
+  - condor/README.md
+  - condor/condor/agents/README.md
+  - deploy/README.md
+  - hummingbot-api/README.md
+corpus_exclude:
+  - hummingbot-site/docs/blog/**
+  - hummingbot-site/docs/release-notes/**
+
+# Per-forum packs: loaded whole into the system prompt.
+packs:
+  install-deploy:
+    - hummingbot-site/docs/installation/**/*.md
+    - hummingbot-site/docs/client/installation.md
+    - hummingbot-site/docs/gateway/installation.md
+    - hummingbot-site/docs/hummingbot-api/installation.md
+    - hummingbot-site/docs/faq.md
+    - hummingbot-site/docs/troubleshooting.md
+    - deploy/README.md
+    - hummingbot-api/README.md
+  condor:
+    - hummingbot-site/docs/condor/**/*.md
+    - hummingbot-site/docs/installation/condor.md
+    - condor/README.md
+    - condor/condor/agents/README.md
+    # TODO: the condor.hummingbot.org docs source, once we know which repo it lives in.
+    # E8: a reviewed, user-facing version of the internal Condor knowledgebase.
+
+max_pack_tokens: 120000

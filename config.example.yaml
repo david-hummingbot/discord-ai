@@ -1,0 +1,43 @@
+# Copy to config.yaml and fill in the IDs from your test server.
+# Secrets (tokens, keys, salt) come from the environment / .env, never from this file.
+
+guild_id: 0                     # the Discord server
+support_role_id: 0              # pinged on escalation
+staff_role_ids: [0]             # may use /remember, approve memory, press buttons on any thread
+memory_channel_id: 0            # private #bot-memory channel for memory proposals
+
+forums:                         # forum channel id -> pack name (packs/<pack>.md, memory/<pack>.md)
+  0: install-deploy
+  1: condor
+
+tags:                           # forum tag names; create them in each forum
+  ai_answered: ai-answered
+  solved: solved
+  needs_human: needs-human
+
+models:                         # OpenRouter slugs; confirm on openrouter.ai/models
+  answer_model: anthropic/claude-sonnet-5.5
+  fallback_models: [deepseek/deepseek-chat]
+  cheap_model: deepseek/deepseek-chat
+  provider:                     # sent as OpenRouter provider preferences
+    data_collection: deny
+
+limits:
+  max_bot_turns: 5              # bot replies per thread before auto-escalation
+  threads_per_user_per_day: 5
+  daily_spend_usd: 10.0
+  max_tool_rounds: 4
+  memory_max_tokens: 4000       # per memory file
+  memory_review_days: 90
+
+link_allowlist:                 # links allowed in memory entries and bot sources
+  - hummingbot.org
+  - github.com/hummingbot
+  - condor.hummingbot.org
+  - botcamp.xyz
+
+paths:
+  packs_dir: packs/out
+  memory_dir: memory
+  db_path: data/discord-ai.sqlite
+  prompt_path: src/discord_ai/prompts/system.md

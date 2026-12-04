@@ -1,0 +1,19 @@
+services:
+  discord-ai:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DISCORD_AI_CONFIG: /app/config.yaml
+      SOURCES_DIR: /app/sources
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data          # SQLite
+      - ./memory:/app/memory      # approved memory entries (git-tracked in this repo)
+      - sources:/app/sources      # cloned docs/source repos
+      - packs:/app/packs/out
+    # Outbound only: Discord gateway, OpenRouter, GitHub. No ports published.
+
+volumes:
+  sources:
+  packs:

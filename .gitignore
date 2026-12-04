@@ -1,0 +1,10 @@
+.env
+config.yaml
+data/
+sources/
+packs/out*/
+evals/report-*.md
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
