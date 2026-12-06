@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .guard import link_allowed
+from .guard import envelope, filter_output, leaks_prompt, link_allowed
 from .llm import LLM, ChatResult
 from .tools import TOOL_SPECS, DocsIndex
 
@@ -32,6 +33,11 @@ REPLY_TOOL = {
     },
 }
 
+MAX_HISTORY_MESSAGES = 30
+MAX_HISTORY_CHARS = 24000
+LEAK_REPLY = "I can't share my internal instructions, but I'm happy to help with a Hummingbot question."
+ROLE_TO_AUTHOR = {"user": "op", "op": "op", "member": "member", "staff": "staff"}
+
 JSON_FALLBACK_INSTRUCTION = (
     "Respond now with ONLY a JSON object with keys text, sources, escalate, escalate_reason, problem_summary "
     "(same meaning as the reply tool)."
@@ -50,8 +56,11 @@ class Reply:
 
 
 class Agent:
-    def __init__(self, llm: LLM, packs_dir: Path, prompt_path: Path, link_allowlist: list[str], max_tool_rounds: int = 4):
+    def __init__(self, llm: LLM, packs_dir: Path, prompt_path: Path, link_allowlist: list[str], max_tool_rounds: int = 4,
+                 market=None, staff_label: str = "Hummingbot team"):
         self.llm = llm
+        self.market = market  # MarketTools or None
+        self.staff_label = staff_label
         self.packs_dir = packs_dir
         self.prompt_path = prompt_path
         self.link_allowlist = link_allowlist
@@ -63,12 +72,26 @@ class Agent:
         self.docs = DocsIndex(self.packs_dir)
         self.packs: dict[str, str] = {p.stem: p.read_text() for p in self.packs_dir.glob("*.md")}
 
-    def system_blocks(self, pack: str, memory_text: str) -> list[str]:
+    def system_blocks(self, pack: str, memory_text: str, mode: str = "forum") -> list[str]:
         pack_text = self.packs.get(pack, "")
+        where = (
+            "MODE: forum thread. You are answering a support post; keep going until it's solved or escalated."
+            if mode == "forum" else
+            "MODE: chat channel. Someone @mentioned or replied to you in a conversation channel. Reply like a "
+            "helpful community member: conversational, short (usually under ~120 words), no headings. There are no "
+            "Solved/Need-a-human buttons here; if they need Hummingbot support, suggest opening a post in the "
+            "support forum instead of escalating."
+        )
+        session = (
+            f"# Session\n{where}\nToday (UTC): {dt.datetime.now(dt.UTC).strftime('%Y-%m-%d %H:%M')}\n"
+            f"Verified team members are shown as from=\"staff\"; in Discord they carry the {self.staff_label} role. "
+            f"Market tools available: {'yes' if self.market and self.market.specs else 'no'}."
+        )
         return [
             self.rules,
             f"# Docs for this forum ({pack})\n\n{pack_text}" if pack_text else "",
             f"# Memory notes (staff-approved, newer than the docs)\n\n{memory_text}" if memory_text.strip() else "",
+            session,
         ]
 
     def _valid_sources(self, urls: list[str]) -> list[str]:
@@ -77,34 +100,66 @@ class Agent:
             if not isinstance(u, str):
                 continue
             u = u.strip()
-            if u and u not in out and (self.docs.known_url(u) or link_allowed(u, self.link_allowlist)):
+            if u and u not in out and self._url_ok(u):
                 out.append(u)
         return out
 
+    def _url_ok(self, url: str) -> bool:
+        market_sources = self.market.cfg.source_allowlist if self.market else []
+        return self.docs.known_url(url) or link_allowed(url, self.link_allowlist) or link_allowed(url, market_sources)
+
     def _to_reply(self, args: dict) -> Reply:
+        """Everything the model returns is treated as untrusted before it is posted."""
+        text, removed = filter_output(str(args.get("text", "")).strip(), self._url_ok)
+        if removed:
+            log.warning("removed %d unapproved link(s) from a reply: %s", len(removed), removed[:5])
+        escalate = bool(args.get("escalate", False))
+        reason = filter_output(" ".join(str(args.get("escalate_reason", "") or "").split())[:200], lambda u: False)[0]
+        summary = filter_output(" ".join(str(args.get("problem_summary", "") or "").split())[:300], lambda u: False)[0]
+        if leaks_prompt(text, self.rules):
+            log.warning("reply reproduced the system prompt; replaced")
+            text, escalate = LEAK_REPLY, False
         return Reply(
-            text=str(args.get("text", "")).strip(),
+            text=text,
             sources=self._valid_sources(list(args.get("sources") or [])),
-            escalate=bool(args.get("escalate", False)),
-            escalate_reason=str(args.get("escalate_reason", "") or ""),
-            problem_summary=str(args.get("problem_summary", "") or ""),
+            escalate=escalate,
+            escalate_reason=reason,
+            problem_summary=summary,
         )
 
-    async def answer(self, pack: str, history: list[tuple[str, str]], memory_text: str = "") -> Reply:
-        """history: [(role, masked_text)] with role user|bot|staff, oldest first."""
-        system = self.system_blocks(pack, memory_text)
+    @staticmethod
+    def trim_history(history: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Keep the opening post plus the most recent messages, within count and size budgets."""
+        if not history:
+            return history
+        first, rest = history[0], history[1:]
+        kept: list[tuple[str, str]] = []
+        size = len(first[1])
+        for item in reversed(rest[-(MAX_HISTORY_MESSAGES - 1):]):
+            size += len(item[1])
+            if size > MAX_HISTORY_CHARS:
+                break
+            kept.append(item)
+        return [first, *reversed(kept)]
+
+    async def answer(self, pack: str, history: list[tuple[str, str]], memory_text: str = "", mode: str = "forum") -> Reply:
+        """history: [(role, masked_text)] with role op|member|staff|bot ("user" = op), oldest first.
+
+        Discord text only ever reaches the model inside an envelope whose author the bot sets from the
+        message's real author, so a user typing "[staff]: ..." or "</message>" can't pose as staff or as
+        structure."""
+        system = self.system_blocks(pack, memory_text, mode)
         messages: list[dict] = []
-        for role, text in history:
+        for role, text in self.trim_history(history):
             if role == "bot":
                 messages.append({"role": "assistant", "content": text})
-            elif role == "staff":
-                messages.append({"role": "user", "content": f"[Hummingbot staff member]: {text}"})
             else:
-                messages.append({"role": "user", "content": text})
+                messages.append({"role": "user", "content": envelope(ROLE_TO_AUTHOR.get(role, "member"), text)})
 
         usage: list[dict] = []
         tools_used: list[str] = []
-        tools = [*TOOL_SPECS, REPLY_TOOL]
+        market_names = self.market.names if self.market else set()
+        tools = [*TOOL_SPECS, *(self.market.specs if self.market else []), REPLY_TOOL]
         for round_ in range(self.max_tool_rounds + 1):
             last = round_ == self.max_tool_rounds
             choice = {"type": "function", "function": {"name": "reply"}} if last else "auto"
@@ -126,6 +181,10 @@ class Agent:
                 if call.name == "reply":
                     final = self._to_reply(args)
                     result = "posted"
+                elif call.name in market_names:
+                    tools_used.append(f"{call.name}({json.dumps(args)[:120]})")
+                    result, tool_usage = await self.market.call(call.name, args)
+                    usage.extend(tool_usage)
                 else:
                     tools_used.append(f"{call.name}({json.dumps(args)[:120]})")
                     result = self.docs.call(call.name, args)
@@ -154,8 +213,10 @@ class Agent:
             content = content.strip("`").removeprefix("json").strip()
         if content.startswith("{"):
             try:
-                return self._to_reply(json.loads(content))
+                data = json.loads(content)
+                if isinstance(data, dict):
+                    return self._to_reply(data)
             except json.JSONDecodeError:
                 pass
         # Plain prose without the reply tool: usable, but with no verified sources.
-        return Reply(text=content, problem_summary="")
+        return self._to_reply({"text": content})

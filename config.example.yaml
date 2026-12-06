@@ -3,12 +3,19 @@
 
 guild_id: 0                     # the Discord server
 support_role_id: 0              # pinged on escalation
-staff_role_ids: [0]             # may use /remember, approve memory, press buttons on any thread
+staff_role_ids: [0]             # VERIFIED TEAM roles, e.g. the @hummingbot-admin role id. Only these count as staff:
+                                # trusted in conversations, /remember, memory approval, mod buttons. Display names
+                                # never count, so impersonators without the role are treated as normal users.
+staff_label: "@hummingbot-admin"  # how the team role is named to users (scam warnings) and to the model
+team_names: []                  # optional: real team display names, to flag lookalike impersonators from day one
 memory_channel_id: 0            # private #bot-memory channel for memory proposals
 
 forums:                         # forum channel id -> pack name (packs/<pack>.md, memory/<pack>.md)
   0: install-deploy
   1: condor
+
+chat_channels:                  # text channels where the bot chats when @mentioned or replied to (no tickets/tags)
+  # 0: general                  # channel id -> pack ("general" = no docs pack; it can still search all docs)
 
 tags:                           # forum tag names; create them in each forum
   ai_answered: ai-answered
@@ -29,6 +36,38 @@ limits:
   max_tool_rounds: 4
   memory_max_tokens: 4000       # per memory file
   memory_review_days: 90
+  replies_per_user_per_day: 30  # bot answers one person can trigger per day (posts + mentions)
+
+spam:                           # see src/discord_ai/spam.py for the rules and their points
+  enabled: true
+  scope: forums                 # forums: only the forums above · all: every channel the bot can see
+  mod_channel_id: 0             # staff-only channel for spam flags; 0 = use memory_channel_id
+  flag_score: 3                 # >= this: review card for mods; the bot still answers
+  act_score: 6                  # >= this: bot won't answer; scam warning + auto actions below
+  auto_delete: false            # needs Manage Messages on those channels
+  auto_timeout_minutes: 0       # needs Moderate Members; e.g. 1440 for 24h. 0 = off
+  warn_in_thread: true          # "this looks like a scam, staff never DM first" under undeleted scams
+  llm_check: true               # cheap model can raise a borderline score (never lower it)
+  new_account_days: 7
+  allowed_bot_ids: []           # app bots allowed to post in the forums without being flagged
+
+market:                         # live market data for trading conversations
+  enabled: true                 # market_data tool (CoinGecko public API; set COINGECKO_API_KEY for a free demo key)
+  web_search: false             # web_search tool via OpenRouter's web plugin (~$0.02 per search); off until approved
+  web_model: ""                 # "" = cheap_model
+  web_max_results: 5
+  cache_seconds: 60
+  source_allowlist:             # market/news links the bot may post; any other link is stripped
+    - coingecko.com
+    - coinmarketcap.com
+    - defillama.com
+    - tradingview.com
+    - coindesk.com
+    - theblock.co
+    - decrypt.co
+    - cointelegraph.com
+    - messari.io
+    - binance.com
 
 link_allowlist:                 # links allowed in memory entries and bot sources
   - hummingbot.org

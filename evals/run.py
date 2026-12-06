@@ -16,6 +16,7 @@ from pathlib import Path
 import yaml
 
 from discord_ai.agent import Agent
+from discord_ai.market import MarketTools
 from discord_ai.config import load_settings
 from discord_ai.guard import mask_secrets
 from discord_ai.llm import OpenRouterLLM
@@ -35,7 +36,9 @@ async def run(args) -> int:
     s = load_settings(args.config)
     model = args.model or s.models.answer_model
     llm = OpenRouterLLM(s.openrouter_api_key, model, [], s.models.provider)
-    agent = Agent(llm, s.packs_dir, s.prompt_path, s.link_allowlist, s.limits.max_tool_rounds)
+    market = MarketTools(s.market, llm, s.models.cheap_model)
+    agent = Agent(llm, s.packs_dir, s.prompt_path, s.link_allowlist, s.limits.max_tool_rounds,
+                  market=market, staff_label=s.staff_label)
     memory = MemoryStore(s.memory_dir, s.link_allowlist)
     cases = yaml.safe_load(Path(args.cases).read_text())
     if args.only:
@@ -46,7 +49,7 @@ async def run(args) -> int:
     passed = total_cost = 0.0
     for c in cases:
         question = mask_secrets(c["question"]).text
-        reply = await agent.answer(c["pack"], [("user", question)], memory.load_for(c["pack"]))
+        reply = await agent.answer(c["pack"], [("user", question)], memory.load_for(c["pack"]), mode=c.get("mode", "forum"))
         cost = sum(u.get("cost_usd", 0) for u in reply.usage)
         cached = sum(u.get("cache_read_tokens", 0) for u in reply.usage)
         total_cost += cost

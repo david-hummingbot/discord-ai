@@ -46,6 +46,7 @@ class ChatResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     raw_message: dict = field(default_factory=dict)  # assistant message to append to history
+    citations: list[dict] = field(default_factory=list)  # web plugin: [{"url", "title"}]
 
 
 class LLM(Protocol):
@@ -57,6 +58,7 @@ class LLM(Protocol):
         tool_choice: Any = None,
         model: str | None = None,
         json_mode: bool = False,
+        plugins: list[dict] | None = None,
     ) -> ChatResult: ...
 
 
@@ -71,10 +73,13 @@ def build_system(system_blocks: list[str], model: str) -> dict:
     if not is_anthropic(model):
         return {"role": "system", "content": "\n\n".join(blocks)}
     content = []
+    marks = 0
     for i, b in enumerate(blocks):
         part: dict = {"type": "text", "text": b}
-        if i > 0 and i <= 3:
+        # the per-request "# Session" block (time, mode) changes every call: never a cache breakpoint
+        if i > 0 and marks < 3 and not b.startswith("# Session"):
             part["cache_control"] = {"type": "ephemeral"}
+            marks += 1
         content.append(part)
     return {"role": "system", "content": content}
 
@@ -90,11 +95,14 @@ class OpenRouterLLM:
         self.fallback_models = fallback_models or []
         self.provider = provider or {}
 
-    async def chat(self, system_blocks, messages, tools=None, tool_choice=None, model=None, json_mode=False):
+    async def chat(self, system_blocks, messages, tools=None, tool_choice=None, model=None, json_mode=False,
+                   plugins=None):
         model = model or self.model
         extra: dict = {"usage": {"include": True}}
         if self.provider:
             extra["provider"] = self.provider
+        if plugins:
+            extra["plugins"] = plugins  # e.g. [{"id": "web", "max_results": 5}] for OpenRouter web search
         fallbacks = [m for m in self.fallback_models if m != model]
         if fallbacks:
             extra["models"] = [model, *fallbacks]
@@ -136,4 +144,9 @@ class OpenRouterLLM:
             raw["tool_calls"] = [
                 {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}} for c in calls
             ]
-        return ChatResult(content=msg.content or "", tool_calls=calls, usage=usage, raw_message=raw)
+        citations = []
+        for a in (getattr(msg, "model_extra", None) or {}).get("annotations") or []:
+            c = (a or {}).get("url_citation") or {}
+            if c.get("url"):
+                citations.append({"url": c["url"], "title": str(c.get("title") or "")[:200]})
+        return ChatResult(content=msg.content or "", tool_calls=calls, usage=usage, raw_message=raw, citations=citations)

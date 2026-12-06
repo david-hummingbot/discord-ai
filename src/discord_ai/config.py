@@ -9,6 +9,9 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
+from .market import MarketConfig
+from .spam import SpamConfig
+
 
 @dataclass
 class Models:
@@ -26,6 +29,7 @@ class Limits:
     max_tool_rounds: int = 4
     memory_max_tokens: int = 4000
     memory_review_days: int = 90
+    replies_per_user_per_day: int = 30   # bot answers one person can trigger per day (posts + mentions)
 
 
 @dataclass
@@ -43,13 +47,18 @@ class Settings:
     memory_dir: Path
     db_path: Path
     prompt_path: Path
+    spam: SpamConfig = field(default_factory=SpamConfig)
+    market: MarketConfig = field(default_factory=MarketConfig)
+    chat_channels: dict[int, str] = field(default_factory=dict)  # text channel id -> pack name (or "general")
+    staff_label: str = "@hummingbot-admin"   # how the verified team role is named to users and the model
+    team_names: list[str] = field(default_factory=list)  # seed list of real team display names (lookalike check)
     discord_token: str = ""
     openrouter_api_key: str = ""
     hash_salt: str = ""
 
     @property
     def pack_names(self) -> list[str]:
-        return sorted(set(self.forums.values()))
+        return sorted(set(self.forums.values()) | set(self.chat_channels.values()))
 
 
 def load_settings(path: str | Path = "config.yaml", base_dir: Path | None = None) -> Settings:
@@ -77,6 +86,11 @@ def load_settings(path: str | Path = "config.yaml", base_dir: Path | None = None
         memory_dir=p("memory_dir", "memory"),
         db_path=p("db_path", "data/discord-ai.sqlite"),
         prompt_path=p("prompt_path", "src/discord_ai/prompts/system.md"),
+        spam=SpamConfig(**raw.get("spam", {})),
+        market=MarketConfig(**raw.get("market", {})),
+        chat_channels={int(k): str(v) for k, v in (raw.get("chat_channels") or {}).items()},
+        staff_label=str(raw.get("staff_label", "@hummingbot-admin")),
+        team_names=[str(n) for n in raw.get("team_names", [])],
         discord_token=os.environ.get("DISCORD_TOKEN", ""),
         openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", ""),
         hash_salt=os.environ.get("HASH_SALT", ""),

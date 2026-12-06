@@ -22,8 +22,10 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
 | `agent.py` | prompt assembly, tool loop, structured `reply`, drops source URLs that aren't real docs |
 | `llm.py` | OpenRouter adapter: cache breakpoints for Anthropic models, fallback models, provider prefs, cost |
 | `tools.py` | `search_docs` (keyword ranking over the corpus), `read_doc` |
+| `market.py` | `market_data` (CoinGecko: overview, coins, trending), optional `web_search` (OpenRouter web plugin) |
 | `packs.py` | builds `packs/out/<pack>.md`, the corpus and the URL index from source repos (`packs/sources.yaml`) |
-| `guard.py` | secret masking (keys, seed phrases, key=value secrets), link allowlist |
+| `guard.py` | secret masking, message envelopes (anti-impersonation), output link/mention filter, prompt-leak check |
+| `spam.py` | spam/scam scoring (invites, DM pitches, drainers, cross-posts, app bots), mod-card actions |
 | `memory.py` | memory files, validation, size cap, review dates, nightly git commit, draft-from-thread |
 | `store.py` | SQLite: threads, masked messages, usage/cost, memory proposals. User IDs only as HMAC |
 
@@ -56,6 +58,29 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
 - `/remember fact:<text> [scope]` (staff): adds a memory entry immediately.
 - `#bot-memory`: approve, edit or reject drafted entries. Entries past their review date are listed there nightly.
 - Packs rebuild nightly at 03:00 UTC (`scripts/nightly.sh`) and at container start.
+
+## Conversation modes and who is legit
+
+- **Forums:** support threads with tags, buttons and escalation.
+- **`chat_channels`:** conversational replies, only when the bot is @mentioned or replied to, using the last 12
+  messages as context.
+- **Topics:** in both modes the bot handles Hummingbot questions (grounded in docs), general trading questions
+  (its own knowledge plus live `market_data`), and light chat. It never predicts prices and never gives
+  personal financial advice.
+- **Staff:** staff means holding a role in `staff_role_ids` (e.g. `@hummingbot-admin`). Names never count, and
+  names that pose as staff or copy a team member are scored as impersonation in `spam.py`.
+
+## Prompt injection and spam
+
+- **Envelopes:** each Discord message reaches the model as `<message from="op|member|staff">`, with `from` set from
+  real roles. Forged tags and "[staff]:" prefixes in user text are defused.
+- **Output:** links that aren't docs or allowlisted are stripped, including masked links, invites and t.me.
+  Pings are made inert, secrets masked, and prompt leaks replaced.
+- **Spam:** forum messages are scored by `spam.py`.
+  - Flag (≥3): a mod card, and the bot still answers.
+  - Act (≥6): no answer, a public scam warning, and optional delete / timeout.
+  - The mod card has Delete / Timeout 24h / Not spam buttons. Each checks the clicker's own Discord permission.
+  - Scores, reasons and actions are kept in the `spam_flags` table for tuning.
 
 ## Notes and limits
 

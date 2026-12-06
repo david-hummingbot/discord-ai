@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS threads(
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id INTEGER NOT NULL,
-  role TEXT NOT NULL,                            -- user | bot | staff
+  role TEXT NOT NULL,                            -- user (=op) | member | bot | staff
   content_masked TEXT NOT NULL,
   created_at REAL NOT NULL
 );
@@ -51,6 +51,17 @@ CREATE TABLE IF NOT EXISTS memory_proposals(
   decided_by_hash TEXT DEFAULT '',
   created_at REAL NOT NULL,
   decided_at REAL
+);
+CREATE TABLE IF NOT EXISTS spam_flags(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
+  author_hash TEXT NOT NULL,
+  score INTEGER NOT NULL,
+  level TEXT NOT NULL,                           -- flag | act
+  reasons TEXT NOT NULL,
+  action TEXT DEFAULT '',                        -- what was done automatically, then by mods
+  created_at REAL NOT NULL
 );
 """
 
@@ -184,3 +195,20 @@ class Store:
         )
         await self.db.commit()
         return cur.rowcount == 1
+
+    # spam ----------------------------------------------------------------
+    async def add_spam_flag(self, channel_id: int, message_id: int, author: str, score: int, level: str,
+                            reasons: list[str], action: str) -> int:
+        cur = await self.db.execute(
+            "INSERT INTO spam_flags(channel_id, message_id, author_hash, score, level, reasons, action, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (channel_id, message_id, author, score, level, "\n".join(reasons), action, time.time()),
+        )
+        await self.db.commit()
+        return cur.lastrowid
+
+    async def note_spam_action(self, message_id: int, action: str) -> None:
+        await self.db.execute(
+            "UPDATE spam_flags SET action = trim(action || ' ' || ?) WHERE message_id=?", (action, message_id)
+        )
+        await self.db.commit()

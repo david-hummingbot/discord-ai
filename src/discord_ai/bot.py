@@ -17,7 +17,9 @@ from .agent import Agent, Reply
 from .config import Settings, load_settings
 from .guard import SECRET_WARNING, mask_secrets
 from .llm import OpenRouterLLM
+from .market import MarketTools
 from .memory import GLOBAL, MemoryError, MemoryStore, draft_fact
+from .spam import ACT, FLAG, OK, AuthorInfo, CrossPostTracker, Verdict, _squash, defang, llm_says_spam, score_message
 from .store import DAY, Store, author_hash
 
 log = logging.getLogger("discord_ai")
@@ -25,6 +27,18 @@ log = logging.getLogger("discord_ai")
 MAX_MSG = 2000
 LIMIT_MSG = "You've reached today's limit for new AI-answered posts. A team member will pick this up."
 SPEND_MSG = "The AI assistant is at its daily limit, so I've tagged the support team for this one."
+REPLY_CAP_MSG = "You've reached today's limit for AI answers. A team member can still help here."
+SCAM_WARNING = (
+    "⚠️ **Heads up:** the message above looks like a scam. Hummingbot staff will **never** DM you first, ask you "
+    "to open a ticket through a link, \"validate\" or \"sync\" your wallet, or ask for keys or seed phrases. "
+    "Real team members have the **{label}** role on their profile; a name alone proves nothing. "
+    "Don't click links or reply to DMs about this. Moderators have been notified."
+)
+CHAT_SPEND_MSG = "I'm at my daily limit for now. For Hummingbot help, open a post in the support forum."
+REMOVED_NOTICE = (
+    "🛡️ I removed a message here that looked like a scam. Reminder: Hummingbot staff will never DM you first "
+    "or ask for keys or seed phrases."
+)
 
 
 def split_message(text: str, limit: int = MAX_MSG) -> list[str]:
@@ -66,6 +80,19 @@ def utc_midnight() -> float:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def message_text(message: discord.Message) -> str:
+    """Content plus embed text: spam bots often post through embeds."""
+    parts = [message.content or ""]
+    for e in message.embeds:
+        parts += [e.title or "", e.description or "", e.url or ""]
+        parts += [f"{f.name} {f.value}" for f in e.fields]
+    return "\n".join(p for p in parts if p)
+
+
+def _age_days(when: dt.datetime | None) -> float | None:
+    return None if when is None else (dt.datetime.now(dt.UTC) - when).total_seconds() / DAY
+
+
 def format_reply(reply: Reply) -> str:
     text = reply.text.strip()
     if reply.sources:
@@ -87,20 +114,26 @@ class SupportBot(discord.Client):
             settings.models.fallback_models,
             settings.models.provider,
         )
+        self.market = MarketTools(settings.market, self.llm, settings.models.cheap_model)
         self.agent = Agent(
-            self.llm, settings.packs_dir, settings.prompt_path, settings.link_allowlist, settings.limits.max_tool_rounds
+            self.llm, settings.packs_dir, settings.prompt_path, settings.link_allowlist, settings.limits.max_tool_rounds,
+            market=self.market, staff_label=settings.staff_label,
         )
         self.memory = MemoryStore(
             settings.memory_dir, settings.link_allowlist, settings.limits.memory_max_tokens,
             settings.limits.memory_review_days,
         )
         self.locks: dict[int, asyncio.Lock] = {}
+        self.crossposts = CrossPostTracker()
+        self.reply_counts: dict[tuple[str, float], int] = {}
+        # squashed names of verified team members (config seed + learned when they post): lookalike detection
+        self.team_names: set[str] = {_squash(n) for n in settings.team_names if _squash(n)}
 
     # ---------------------------------------------------------------- setup
     async def setup_hook(self) -> None:
         await self.store.open()
         self.add_view(ThreadButtons(self))
-        self.add_dynamic_items(ProposalButton)
+        self.add_dynamic_items(ProposalButton, ModButton)
         register_commands(self)
         guild = discord.Object(id=self.s.guild_id)
         self.tree.copy_global_to(guild=guild)
@@ -109,6 +142,7 @@ class SupportBot(discord.Client):
 
     async def close(self) -> None:
         await self.store.close()
+        await self.market.close()
         await super().close()
 
     # ---------------------------------------------------------------- helpers
@@ -116,8 +150,25 @@ class SupportBot(discord.Client):
         return author_hash(user.id, self.s.hash_salt)
 
     def is_staff(self, member: discord.abc.User) -> bool:
+        """Verified team = holds a configured team role (e.g. @hummingbot-admin). Names never count."""
         roles = getattr(member, "roles", None) or []
         return any(r.id in self.s.staff_role_ids or r.id == self.s.support_role_id for r in roles)
+
+    @staticmethod
+    def names_of(user: discord.abc.User) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(n for n in (getattr(user, "nick", None), getattr(user, "global_name", None),
+                                                getattr(user, "display_name", None), user.name) if n))
+
+    def learn_team_names(self, member: discord.abc.User) -> None:
+        for n in self.names_of(member):
+            if sq := _squash(n):
+                self.team_names.add(sq)
+
+    def chat_pack_for(self, channel) -> str | None:
+        for cid in (getattr(channel, "id", None), getattr(channel, "parent_id", None)):
+            if cid in self.s.chat_channels:
+                return self.s.chat_channels[cid]
+        return None
 
     def pack_for(self, channel: discord.abc.GuildChannel | discord.Thread | None) -> str | None:
         parent_id = getattr(channel, "parent_id", None)
@@ -150,8 +201,15 @@ class SupportBot(discord.Client):
         if not pack:
             return
         starter = await self._starter_message(thread)
-        if starter is None or starter.author.bot:
+        if starter is None or (self.user and starter.author.id == self.user.id):
             return
+        if await self.screen(starter, pack, bot_free=True):
+            return  # acted on as spam: mods decide; "Not spam" starts the answer
+        if starter.author.bot:
+            return
+        await self.start_thread(thread, starter, pack)
+
+    async def start_thread(self, thread: discord.Thread, starter: discord.Message, pack: str) -> None:
         author = self.hash(starter.author)
         if await self.store.threads_by_author_since(author, utc_midnight()) >= self.s.limits.threads_per_user_per_day:
             await self.store.create_thread(thread.id, pack, author)
@@ -176,14 +234,26 @@ class SupportBot(discord.Client):
         return None
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot or not isinstance(message.channel, discord.Thread):
+        if message.guild is None or message.guild.id != self.s.guild_id:
+            return
+        if self.user and message.author.id == self.user.id:
+            return
+        pack = self.pack_for(message.channel)
+        chat_pack = None if pack else self.chat_pack_for(message.channel)
+        if isinstance(message.channel, discord.Thread) and message.id == message.channel.id and pack:
+            return  # forum starter message: on_thread_create screens and answers it
+        if not message.author.bot and self.is_staff(message.author):
+            self.learn_team_names(message.author)
+        if await self.screen(message, pack or chat_pack, bot_free=bool(pack)):
+            return
+        if message.author.bot:
+            return
+        if chat_pack is not None:
+            await self.handle_chat(message, chat_pack)
+            return
+        if not isinstance(message.channel, discord.Thread) or not pack:
             return
         thread = message.channel
-        if message.id == thread.id:
-            return  # forum starter message: handled by on_thread_create
-        pack = self.pack_for(thread)
-        if not pack:
-            return
         row = await self.store.get_thread(thread.id)
         if row is None:
             return  # thread predates the bot
@@ -200,14 +270,20 @@ class SupportBot(discord.Client):
             return
 
         is_op = self.hash(message.author) == row.author_hash
-        if not mentioned and (not is_op or row.status in ("solved", "needs_human")):
-            await self.store.add_message(thread.id, "staff" if staff else "user", masked.text)
+        role = "staff" if staff else "user" if is_op else "member"
+        # Once escalated, only staff can bring the bot back in; otherwise the OP (or an @mention) gets an answer.
+        quiet = (row.status == "needs_human" and not staff) or (
+            not mentioned and (not is_op or row.status == "solved")
+        )
+        if quiet:
+            await self.store.add_message(thread.id, role, masked.text)
             return
-        await self.handle_user_message(thread, message, masked.text, pack, premasked=True)
+        await self.handle_user_message(thread, message, masked.text, pack, premasked=True, role=role)
 
     # ---------------------------------------------------------------- answering
     async def handle_user_message(
-        self, thread: discord.Thread, message: discord.Message, text: str, pack: str, premasked: bool = False
+        self, thread: discord.Thread, message: discord.Message, text: str, pack: str, premasked: bool = False,
+        role: str = "user",
     ) -> None:
         lock = self.locks.setdefault(thread.id, asyncio.Lock())
         if lock.locked():
@@ -218,8 +294,10 @@ class SupportBot(discord.Client):
                 if m.warn:
                     await message.reply(SECRET_WARNING, mention_author=True)
                 text = m.text
-            await self.store.add_message(thread.id, "user", text)
+            await self.store.add_message(thread.id, role, text)
 
+            if role != "staff" and not await self._take_reply_slot(message.author, thread):
+                return
             if await self.store.spend_since(utc_midnight()) >= self.s.limits.daily_spend_usd:
                 await self.escalate(thread, "daily spend cap reached", prefix=SPEND_MSG)
                 return
@@ -250,6 +328,187 @@ class SupportBot(discord.Client):
                 await self.set_tag(thread, "ai_answered")
             if reply.escalate:
                 await self.escalate(thread, reply.escalate_reason or "assistant not confident")
+
+    async def _take_reply_slot(self, user: discord.abc.User, channel: discord.abc.Messageable) -> bool:
+        """Per-person daily cap on bot answers (new posts + follow-ups + mentions). In memory; resets on restart."""
+        day = utc_midnight()
+        key = (self.hash(user), day)
+        for k in [k for k in self.reply_counts if k[1] != day]:
+            del self.reply_counts[k]
+        n = self.reply_counts.get(key, 0)
+        self.reply_counts[key] = n + 1
+        if n < self.s.limits.replies_per_user_per_day:
+            return True
+        if n == self.s.limits.replies_per_user_per_day:
+            await channel.send(REPLY_CAP_MSG)
+        return False
+
+    # ---------------------------------------------------------------- chat channels
+    async def handle_chat(self, message: discord.Message, pack: str) -> None:
+        """Conversational replies in chat channels: only when the bot is @mentioned or replied to."""
+        masked = mask_secrets(message.content)
+        if masked.warn:
+            await message.reply(SECRET_WARNING, mention_author=True)
+        me = self.user
+        ref = message.reference.resolved if message.reference else None
+        addressed = me is not None and (me in message.mentions or (
+            isinstance(ref, discord.Message) and ref.author.id == me.id))
+        if not addressed:
+            return
+        channel = message.channel
+        lock = self.locks.setdefault(channel.id, asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            staff = self.is_staff(message.author)
+            if not staff and not await self._take_reply_slot(message.author, channel):
+                return
+            if await self.store.spend_since(utc_midnight()) >= self.s.limits.daily_spend_usd:
+                await message.reply(CHAT_SPEND_MSG, mention_author=False)
+                return
+            history = await self._chat_history(message)
+            async with channel.typing():
+                try:
+                    reply = await self.agent.answer(pack, history, self.memory.load_for(pack), mode="chat")
+                except Exception:
+                    log.exception("agent failed in chat channel %s", channel.id)
+                    return
+            for u in reply.usage:
+                await self.store.record_usage(None, u)
+            text = format_reply(reply)
+            if reply.escalate and self.s.forums:
+                text += f"\n\nFor a proper look, open a post in <#{next(iter(self.s.forums))}> and the team will help."
+            for i, chunk in enumerate(split_message(text)):
+                if i == 0:
+                    await message.reply(chunk, mention_author=False)
+                else:
+                    await channel.send(chunk)
+
+    async def _chat_history(self, message: discord.Message, limit: int = 12) -> list[tuple[str, str]]:
+        """Recent channel context, oldest first. The asker is 'op'; everyone else is member/staff/bot by role."""
+        me = getattr(self.user, "id", None)
+        msgs = [m async for m in message.channel.history(limit=limit, before=message)][::-1] + [message]
+        out = []
+        for m in msgs:
+            text = mask_secrets(m.content or "").text.strip()
+            if not text:
+                continue
+            if m.author.id == me:
+                role = "bot"
+            elif m.author.bot:
+                continue
+            elif self.is_staff(m.author):
+                role = "staff"
+            elif m.author.id == message.author.id:
+                role = "user"
+            else:
+                role = "member"
+            if me:
+                text = text.replace(f"<@{me}>", "").replace(f"<@!{me}>", "").strip()
+            out.append((role, text))
+        return out
+
+    # ---------------------------------------------------------------- spam
+    def mod_channel(self) -> discord.TextChannel | None:
+        ch = self.get_channel(self.s.spam.mod_channel_id or self.s.memory_channel_id)
+        return ch if isinstance(ch, discord.TextChannel) else None
+
+    async def screen(self, message: discord.Message, pack: str | None, bot_free: bool = True) -> bool:
+        """Score a message for spam and flag or act on it. True (act level only) means: don't answer it.
+        bot_free: app bots are suspicious here (support forums), not in chat channels."""
+        cfg = self.s.spam
+        author = message.author
+        is_bot = author.bot or message.webhook_id is not None
+        if not cfg.enabled or (cfg.scope != "all" and not pack):
+            return False
+        if is_bot and (author.id in cfg.allowed_bot_ids or not pack or not bot_free):
+            return False  # bots elsewhere in the server are normal; only the support forums are bot-free
+        if not is_bot and self.is_staff(author):
+            return False
+        text = message_text(message)
+        if not text.strip() and not is_bot:
+            return False
+        channel = message.channel
+        info = AuthorInfo(
+            is_bot=is_bot,
+            names=() if is_bot else self.names_of(author),
+            account_age_days=_age_days(getattr(author, "created_at", None)),
+            joined_days=_age_days(getattr(author, "joined_at", None)),
+            in_others_thread=isinstance(channel, discord.Thread) and channel.owner_id not in (None, author.id),
+        )
+        crossposts = self.crossposts.record(author.id, channel.id, text)
+        v = score_message(text, info, self.s.link_allowlist, cfg, crossposts, self.team_names)
+        if v.level == FLAG and cfg.llm_check and self.s.models.cheap_model:
+            try:
+                spam, why, usage = await llm_says_spam(self.llm, self.s.models.cheap_model, text)
+                await self.store.record_usage(None, usage)
+                if spam:
+                    v.add(cfg.act_score - v.score, f"LLM check: {why or 'scam'}")
+                    v.level = ACT
+            except Exception:
+                log.exception("spam LLM check failed")
+        if v.level == OK:
+            return False
+        await self.act_on_spam(message, v)
+        return v.level == ACT
+
+    async def act_on_spam(self, message: discord.Message, v: Verdict) -> None:
+        cfg = self.s.spam
+        actions: list[str] = []
+        author = message.author
+        if v.level == ACT:
+            if cfg.auto_delete:
+                try:
+                    await message.delete()
+                    actions.append("deleted")
+                except discord.HTTPException as e:
+                    actions.append(f"delete failed ({e.status})")
+            if cfg.auto_timeout_minutes and isinstance(author, discord.Member) and not author.bot:
+                try:
+                    await author.timeout(dt.timedelta(minutes=cfg.auto_timeout_minutes), reason="discord-ai: suspected spam")
+                    actions.append(f"timed out {cfg.auto_timeout_minutes}m")
+                except discord.HTTPException as e:
+                    actions.append(f"timeout failed ({e.status})")
+            if cfg.warn_in_thread:
+                try:
+                    if "deleted" in actions:
+                        if isinstance(message.channel, discord.Thread) and message.id != message.channel.id:
+                            await message.channel.send(REMOVED_NOTICE)
+                    else:
+                        await message.reply(SCAM_WARNING.format(label=self.s.staff_label), mention_author=False)
+                        actions.append("warned")
+                except discord.HTTPException:
+                    pass
+        action = ", ".join(actions) or "none (flag only)"
+        log.info("spam %s score=%s msg=%s action=%s reasons=%s", v.level, v.score, message.id, action, v.reasons)
+        await self.store.add_spam_flag(message.channel.id, message.id, self.hash(author), v.score, v.level, v.reasons, action)
+        channel = self.mod_channel()
+        if channel is None:
+            log.warning("no mod channel; spam flag for message %s not posted", message.id)
+            return
+        age = _age_days(getattr(author, "created_at", None))
+        embed = discord.Embed(
+            title=f"🚩 Suspected spam · score {v.score} · {'auto-acted' if v.level == ACT else 'needs review'}",
+            description="```\n" + defang(mask_secrets(message_text(message)).text)[:1500] + "\n```",
+            color=discord.Color.red() if v.level == ACT else discord.Color.orange(),
+        )
+        embed.add_field(
+            name="Author",
+            value=f"{author.mention} `{author.id}`" + (" · app bot/webhook" if author.bot or message.webhook_id else "")
+            + (f" · account {age:.1f} days old" if age is not None else ""),
+            inline=False,
+        )
+        embed.add_field(name="Where", value=message.jump_url, inline=False)
+        embed.add_field(name="Why", value="\n".join(v.reasons)[:1000], inline=False)
+        embed.add_field(name="Auto action", value=action, inline=False)
+        view = discord.ui.View(timeout=None)
+        ids = (message.channel.id, message.id, author.id)
+        if "deleted" not in actions:
+            view.add_item(ModButton("delete", *ids))
+        if isinstance(author, discord.Member) and not author.bot:
+            view.add_item(ModButton("timeout", *ids))
+        view.add_item(ModButton("ok", *ids))
+        await channel.send(embed=embed, view=view)
 
     async def escalate(self, thread: discord.Thread, reason: str, prefix: str = "") -> None:
         row = await self.store.get_thread(thread.id)
@@ -423,6 +682,77 @@ class ProposalButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dai:m
                 )
             else:
                 await interaction.response.send_message("Already decided.", ephemeral=True)
+
+
+class ModButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"dai:mod:(?P<action>delete|timeout|ok):(?P<ch>\d+):(?P<msg>\d+):(?P<user>\d+)",
+):
+    """Buttons on a spam flag. Each action needs the clicker's own Discord permission, not just a staff role."""
+
+    LABELS = {"delete": ("Delete message", discord.ButtonStyle.danger),
+              "timeout": ("Timeout 24h", discord.ButtonStyle.secondary),
+              "ok": ("Not spam", discord.ButtonStyle.success)}
+
+    def __init__(self, action: str, ch: int, msg: int, user: int):
+        label, style = self.LABELS[action]
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"dai:mod:{action}:{ch}:{msg}:{user}"))
+        self.action, self.ch, self.msg, self.user_id = action, ch, msg, user
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["action"], int(match["ch"]), int(match["msg"]), int(match["user"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: SupportBot = interaction.client  # type: ignore[assignment]
+        perms = getattr(interaction.user, "guild_permissions", None)
+        need = {"delete": "manage_messages", "timeout": "moderate_members", "ok": None}[self.action]
+        if not bot.is_staff(interaction.user) or (need and not (perms and getattr(perms, need))):
+            await interaction.response.send_message(
+                "You need a staff role" + (f" and the {need.replace('_', ' ')} permission" if need else "") + ".",
+                ephemeral=True,
+            )
+            return
+        guild = interaction.guild
+        channel = bot.get_channel(self.ch)
+        try:
+            if channel is None:
+                channel = await bot.fetch_channel(self.ch)
+            if self.action == "delete":
+                await (await channel.fetch_message(self.msg)).delete()
+                result = "🗑️ Deleted"
+            elif self.action == "timeout":
+                member = guild.get_member(self.user_id) or await guild.fetch_member(self.user_id)
+                await member.timeout(dt.timedelta(hours=24), reason=f"discord-ai spam flag, by {interaction.user}")
+                result = "⏳ Timed out 24h"
+            else:
+                result = "✅ Marked not spam"
+                await self._answer_if_unhandled_thread(bot, channel)
+        except discord.NotFound:
+            result = "Already gone"
+        except discord.Forbidden:
+            await interaction.response.send_message("The bot lacks the Discord permission for that.", ephemeral=True)
+            return
+        await bot.store.note_spam_action(self.msg, f"{self.action} by mod")
+        content = f"{result} by {interaction.user.mention}"
+        if interaction.message and interaction.message.content:
+            content = interaction.message.content + "\n" + content
+        await interaction.response.edit_message(content=content)
+
+    @staticmethod
+    async def _answer_if_unhandled_thread(bot: SupportBot, channel) -> None:
+        """'Not spam' on a forum post the bot held back: answer it now."""
+        if not isinstance(channel, discord.Thread):
+            return
+        pack = bot.pack_for(channel)
+        if not pack or await bot.store.get_thread(channel.id) is not None:
+            return
+        try:
+            starter = await channel.fetch_message(channel.id)
+        except discord.NotFound:
+            return
+        if not starter.author.bot:
+            asyncio.create_task(bot.start_thread(channel, starter, pack))
 
 
 def register_commands(bot: SupportBot) -> None:
