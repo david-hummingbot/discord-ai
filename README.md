@@ -18,7 +18,7 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
 
 | Module | Role |
 |---|---|
-| `bot.py` | discord.py client: thread/message events, buttons, escalation, `/remember`, memory approvals, nightly task |
+| `bot.py` | discord.py client: thread/message events, buttons, escalation, `/remember`, `/forget-me` + `/opt-in`, memory approvals, nightly task (incl. retention purge) |
 | `agent.py` | prompt assembly, tool loop, structured `reply`, drops source URLs that aren't real docs |
 | `llm.py` | OpenRouter adapter: cache breakpoints for Anthropic models, fallback models, provider prefs, cost |
 | `tools.py` | `search_docs` (keyword ranking over the corpus), `read_doc` |
@@ -56,6 +56,9 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
   `evals/report-<date>-<model>.md` for manual grading. Run it for both candidate models before picking
   `answer_model`. Replace the seed cases with ~15 real past Discord questions.
 - `/remember fact:<text> [scope]` (staff): adds a memory entry immediately.
+- `/forget-me` (anyone): after a confirm step, deletes the person's stored messages (and the stored history of
+  threads they started) and opts them out. From then on the bot neither stores nor answers their messages, and
+  their forum posts go straight to `@Support`. `/opt-in` undoes the opt-out.
 - `#bot-memory`: approve, edit or reject drafted entries. Entries past their review date are listed there nightly.
 - Packs rebuild nightly at 03:00 UTC (`scripts/nightly.sh`) and at container start.
 
@@ -82,6 +85,22 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
   - The mod card has Delete / Timeout 24h / Not spam buttons. Each checks the clicker's own Discord permission.
   - Scores, reasons and actions are kept in the `spam_flags` table for tuning.
 
+## Data handling (Message Content intent)
+
+Discord asks about this when you enable the Message Content intent. The answers this code supports:
+
+- **What's stored:** masked message text for forum threads the bot tracks, with user IDs only as salted hashes;
+  AI thread summaries; spam flags (score and reasons, no message text); LLM usage and cost. Chat-channel context
+  is read live from Discord and never stored.
+- **Retention:** `retention.messages_days` (default 30) for message text and summaries, and
+  `retention.moderation_days` (default 90) for spam flags. It's purged at start-up and nightly.
+- **Opt-out and deletion:** `/forget-me` and `/opt-in` (see above).
+- **No training:** message text goes to the LLM only to write a reply (OpenRouter with `data_collection: deny`).
+  Nothing is used to train or fine-tune a model.
+- **Encryption at rest (required by Discord's developer policy):** keep `./data` on an encrypted volume, e.g. a
+  LUKS-encrypted disk or the cloud provider's encrypted block storage. The app doesn't encrypt the SQLite file
+  itself.
+
 ## Notes and limits
 
 - **Memory history (Docker):** the container mounts `./memory` but not the repo's `.git`, so the in-container
@@ -90,5 +109,6 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
   Docker, where the nightly commit works directly.
 - **Ambiguous values:** a bare 64-hex string or an 87–88 character base58 string could be a key or a tx
   hash/signature. These are masked without the rotate-your-key warning. `0x`-prefixed hashes and URLs are kept.
-- **Condor docs gap:** the Condor pack is thin until the condor.hummingbot.org docs source is added to
-  `packs/sources.yaml` (see the TODO there).
+- **Condor docs:** condor.hummingbot.org publishes `llms-full.txt` (all 266 pages). Ingesting it is planned
+  with the knowledge index (plan P1a); until then the Condor pack only has the README and the hummingbot.org
+  Condor page.

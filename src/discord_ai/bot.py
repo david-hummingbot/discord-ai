@@ -28,6 +28,17 @@ MAX_MSG = 2000
 LIMIT_MSG = "You've reached today's limit for new AI-answered posts. A team member will pick this up."
 SPEND_MSG = "The AI assistant is at its daily limit, so I've tagged the support team for this one."
 REPLY_CAP_MSG = "You've reached today's limit for AI answers. A team member can still help here."
+OPTED_OUT_THREAD_MSG = "This poster has opted out of the AI assistant, so a team member will answer."
+OPTED_OUT_NOTE = "You've opted out of the AI assistant, so it won't read or answer your messages. Use `/opt-in` to undo."
+FORGET_CONFIRM = (
+    "**Delete your data and opt out of the AI assistant?**\n"
+    "• Your messages stored by the assistant are deleted now, along with the stored history of threads you started.\n"
+    "• From now on it won't store, read or answer your messages; a team member will help you instead.\n"
+    "• Spam protection still checks every message. Moderation records hold only a score and reasons, never your "
+    "text, and are deleted after {mod_days} days.\n"
+    "• Messages on Discord itself are untouched: delete those in Discord if you want them gone.\n"
+    "Use `/opt-in` at any time to undo the opt-out."
+)
 SCAM_WARNING = (
     "⚠️ **Heads up:** the message above looks like a scam. Hummingbot staff will **never** DM you first, ask you "
     "to open a ticket through a link, \"validate\" or \"sync\" your wallet, or ask for keys or seed phrases. "
@@ -128,10 +139,14 @@ class SupportBot(discord.Client):
         self.reply_counts: dict[tuple[str, float], int] = {}
         # squashed names of verified team members (config seed + learned when they post): lookalike detection
         self.team_names: set[str] = {_squash(n) for n in settings.team_names if _squash(n)}
+        self.opted_out: set[str] = set()                 # author hashes that used /forget-me (loaded at start)
+        self.opt_notes: dict[str, float] = {}            # hash -> day we last told them they're opted out
 
     # ---------------------------------------------------------------- setup
     async def setup_hook(self) -> None:
         await self.store.open()
+        await self.purge()
+        self.opted_out = await self.store.opted_out()
         self.add_view(ThreadButtons(self))
         self.add_dynamic_items(ProposalButton, ModButton)
         register_commands(self)
@@ -148,6 +163,22 @@ class SupportBot(discord.Client):
     # ---------------------------------------------------------------- helpers
     def hash(self, user: discord.abc.User) -> str:
         return author_hash(user.id, self.s.hash_salt)
+
+    def is_opted_out(self, user: discord.abc.User) -> bool:
+        return self.hash(user) in self.opted_out
+
+    async def note_opted_out(self, message: discord.Message) -> None:
+        """Tell an opted-out person (at most once a day) why the bot isn't answering them."""
+        h, day = self.hash(message.author), utc_midnight()
+        if self.opt_notes.get(h) == day:
+            return
+        self.opt_notes[h] = day
+        await message.reply(OPTED_OUT_NOTE, mention_author=False)
+
+    async def purge(self) -> None:
+        r = self.s.retention
+        counts = await self.store.purge(r.messages_days, r.moderation_days)
+        log.info("retention purge (%sd messages, %sd moderation): %s", r.messages_days, r.moderation_days, counts)
 
     def is_staff(self, member: discord.abc.User) -> bool:
         """Verified team = holds a configured team role (e.g. @hummingbot-admin). Names never count."""
@@ -211,6 +242,10 @@ class SupportBot(discord.Client):
 
     async def start_thread(self, thread: discord.Thread, starter: discord.Message, pack: str) -> None:
         author = self.hash(starter.author)
+        if author in self.opted_out:
+            await self.store.create_thread(thread.id, pack, author)
+            await self.escalate(thread, "poster opted out of the AI assistant", prefix=OPTED_OUT_THREAD_MSG)
+            return
         if await self.store.threads_by_author_since(author, utc_midnight()) >= self.s.limits.threads_per_user_per_day:
             await self.store.create_thread(thread.id, pack, author)
             await thread.send(LIMIT_MSG)
@@ -248,6 +283,11 @@ class SupportBot(discord.Client):
             return
         if message.author.bot:
             return
+        if self.is_opted_out(message.author):
+            # screened above like everyone else; never stored, read by the model or answered
+            if self.user is not None and self.user in message.mentions and (pack or chat_pack is not None):
+                await self.note_opted_out(message)
+            return
         if chat_pack is not None:
             await self.handle_chat(message, chat_pack)
             return
@@ -264,19 +304,20 @@ class SupportBot(discord.Client):
         if masked.warn:
             await message.reply(SECRET_WARNING, mention_author=True)
 
+        who = self.hash(message.author)
         if staff and not mentioned:
-            await self.store.add_message(thread.id, "staff", masked.text)
+            await self.store.add_message(thread.id, "staff", masked.text, who)
             await self._maybe_draft_correction(message, thread, pack)
             return
 
-        is_op = self.hash(message.author) == row.author_hash
+        is_op = who == row.author_hash
         role = "staff" if staff else "user" if is_op else "member"
         # Once escalated, only staff can bring the bot back in; otherwise the OP (or an @mention) gets an answer.
         quiet = (row.status == "needs_human" and not staff) or (
             not mentioned and (not is_op or row.status == "solved")
         )
         if quiet:
-            await self.store.add_message(thread.id, role, masked.text)
+            await self.store.add_message(thread.id, role, masked.text, who)
             return
         await self.handle_user_message(thread, message, masked.text, pack, premasked=True, role=role)
 
@@ -294,7 +335,7 @@ class SupportBot(discord.Client):
                 if m.warn:
                     await message.reply(SECRET_WARNING, mention_author=True)
                 text = m.text
-            await self.store.add_message(thread.id, role, text)
+            await self.store.add_message(thread.id, role, text, self.hash(message.author))
 
             if role != "staff" and not await self._take_reply_slot(message.author, thread):
                 return
@@ -395,7 +436,7 @@ class SupportBot(discord.Client):
                 continue
             if m.author.id == me:
                 role = "bot"
-            elif m.author.bot:
+            elif m.author.bot or self.is_opted_out(m.author):
                 continue
             elif self.is_staff(m.author):
                 role = "staff"
@@ -569,6 +610,7 @@ class SupportBot(discord.Client):
     # ---------------------------------------------------------------- nightly
     @tasks.loop(time=dt.time(hour=3, tzinfo=dt.UTC))
     async def nightly(self) -> None:
+        await self.purge()
         script = Path(__file__).resolve().parents[2] / "scripts" / "nightly.sh"
         if script.exists():
             r = await asyncio.to_thread(subprocess.run, ["bash", str(script)], capture_output=True, text=True)
@@ -757,6 +799,7 @@ class ModButton(
 
 def register_commands(bot: SupportBot) -> None:
     scopes = [GLOBAL, *bot.s.pack_names]
+    register_privacy_commands(bot)
 
     @bot.tree.command(name="remember", description="Staff: add a fact to the bot's memory")
     @app_commands.describe(fact="One short, durable fact", scope="Which memory file (default: this forum, else global)")
@@ -773,6 +816,53 @@ def register_commands(bot: SupportBot) -> None:
             await interaction.response.send_message(f"Not saved: {e}", ephemeral=True)
             return
         await interaction.response.send_message(f"Saved `{eid}` to memory/{name}.md", ephemeral=True)
+
+
+class ForgetConfirm(discord.ui.View):
+    """Ephemeral confirm step for /forget-me (only the person who ran the command can see it)."""
+
+    def __init__(self, bot: SupportBot):
+        super().__init__(timeout=180)
+        self.bot = bot
+
+    @discord.ui.button(label="Delete my data and opt out", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        h = self.bot.hash(interaction.user)
+        counts = await self.bot.store.forget(h)
+        await self.bot.store.set_opt_out(h, True)
+        self.bot.opted_out.add(h)
+        log.info("forget-me: %s", counts)  # counts only, never who
+        await interaction.response.edit_message(
+            content=(f"Done. Deleted {counts['messages']} stored message(s) and cleared {counts['threads']} "
+                     "thread summary(ies). The AI assistant won't store, read or answer your messages from now on. "
+                     "Use `/opt-in` to undo."),
+            view=None,
+        )
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="Cancelled. Nothing was deleted.", view=None)
+        self.stop()
+
+
+def register_privacy_commands(bot: SupportBot) -> None:
+    @bot.tree.command(name="forget-me", description="Delete what the AI assistant stored about you and opt out")
+    async def forget_me(interaction: discord.Interaction):
+        await interaction.response.send_message(
+            FORGET_CONFIRM.format(mod_days=bot.s.retention.moderation_days), view=ForgetConfirm(bot), ephemeral=True)
+
+    @bot.tree.command(name="opt-in", description="Let the AI assistant answer you again after /forget-me")
+    async def opt_in(interaction: discord.Interaction):
+        h = bot.hash(interaction.user)
+        if h not in bot.opted_out:
+            await interaction.response.send_message("You're not opted out; the assistant can already answer you.",
+                                                    ephemeral=True)
+            return
+        await bot.store.set_opt_out(h, False)
+        bot.opted_out.discard(h)
+        await interaction.response.send_message(
+            "Done. The AI assistant can answer you again. Nothing deleted earlier comes back.", ephemeral=True)
 
 
 def main() -> None:

@@ -33,6 +33,12 @@ class Limits:
 
 
 @dataclass
+class Retention:
+    messages_days: int = 30      # stored message text + AI thread summaries (told to Discord in the intent review)
+    moderation_days: int = 90    # spam flags: score, reasons and actions (no message text)
+
+
+@dataclass
 class Settings:
     guild_id: int
     support_role_id: int
@@ -49,6 +55,7 @@ class Settings:
     prompt_path: Path
     spam: SpamConfig = field(default_factory=SpamConfig)
     market: MarketConfig = field(default_factory=MarketConfig)
+    retention: Retention = field(default_factory=Retention)
     chat_channels: dict[int, str] = field(default_factory=dict)  # text channel id -> pack name (or "general")
     staff_label: str = "@hummingbot-admin"   # how the verified team role is named to users and the model
     team_names: list[str] = field(default_factory=list)  # seed list of real team display names (lookalike check)
@@ -88,6 +95,7 @@ def load_settings(path: str | Path = "config.yaml", base_dir: Path | None = None
         prompt_path=p("prompt_path", "src/discord_ai/prompts/system.md"),
         spam=SpamConfig(**raw.get("spam", {})),
         market=MarketConfig(**raw.get("market", {})),
+        retention=Retention(**(raw.get("retention") or {})),
         chat_channels={int(k): str(v) for k, v in (raw.get("chat_channels") or {}).items()},
         staff_label=str(raw.get("staff_label", "@hummingbot-admin")),
         team_names=[str(n) for n in raw.get("team_names", [])],

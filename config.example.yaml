@@ -51,6 +51,10 @@ spam:                           # see src/discord_ai/spam.py for the rules and t
   new_account_days: 7
   allowed_bot_ids: []           # app bots allowed to post in the forums without being flagged
 
+retention:                      # what we tell Discord in the Message Content intent review; purged at start + nightly
+  messages_days: 30             # stored message text + AI thread summaries
+  moderation_days: 90           # spam flags (score, reasons, actions; no message text)
+
 market:                         # live market data for trading conversations
   enabled: true                 # market_data tool (CoinGecko public API; set COINGECKO_API_KEY for a free demo key)
   web_search: false             # web_search tool via OpenRouter's web plugin (~$0.02 per search); off until approved

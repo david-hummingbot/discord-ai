@@ -1,6 +1,13 @@
-"""SQLite persistence: thread state, masked messages, LLM usage, memory proposals.
+"""SQLite persistence: thread state, masked messages, LLM usage, memory proposals, spam flags, opt-outs.
 
 User IDs are never stored raw, only as HMAC(user_id, HASH_SALT) via `author_hash`.
+
+Data handling (what we tell Discord in the Message Content intent review):
+- `purge()` runs at start-up and nightly: stored message text and AI summaries older than
+  `retention.messages_days` (default 30) are deleted; moderation records after `retention.moderation_days`.
+- `forget()` backs `/forget-me`: it deletes a person's stored messages (and the whole history of threads they
+  started) and records an opt-out, after which the bot neither stores nor answers their messages.
+- The database file must live on an encrypted volume (see README, "Data handling").
 """
 
 from __future__ import annotations
@@ -29,7 +36,8 @@ CREATE TABLE IF NOT EXISTS messages(
   thread_id INTEGER NOT NULL,
   role TEXT NOT NULL,                            -- user (=op) | member | bot | staff
   content_masked TEXT NOT NULL,
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  author_hash TEXT NOT NULL DEFAULT ''           -- '' for the bot
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, id);
 CREATE TABLE IF NOT EXISTS usage(
@@ -61,6 +69,10 @@ CREATE TABLE IF NOT EXISTS spam_flags(
   level TEXT NOT NULL,                           -- flag | act
   reasons TEXT NOT NULL,
   action TEXT DEFAULT '',                        -- what was done automatically, then by mods
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS opt_outs(
+  author_hash TEXT PRIMARY KEY,
   created_at REAL NOT NULL
 );
 """
@@ -95,8 +107,17 @@ class Store:
         self.db = await aiosqlite.connect(self.path)
         self.db.row_factory = aiosqlite.Row
         await self.db.executescript(SCHEMA)
+        await self._migrate()
         await self.db.commit()
         return self
+
+    async def _migrate(self) -> None:
+        """Databases created before messages.author_hash existed get the column (old rows stay '')."""
+        async with self.db.execute("PRAGMA table_info(messages)") as cur:
+            cols = {r["name"] for r in await cur.fetchall()}
+        if "author_hash" not in cols:
+            await self.db.execute("ALTER TABLE messages ADD COLUMN author_hash TEXT NOT NULL DEFAULT ''")
+        await self.db.execute("CREATE INDEX IF NOT EXISTS messages_author ON messages(author_hash)")
 
     async def close(self) -> None:
         if self.db:
@@ -135,10 +156,10 @@ class Store:
             return (await cur.fetchone())[0]
 
     # messages ------------------------------------------------------------
-    async def add_message(self, thread_id: int, role: str, content_masked: str) -> None:
+    async def add_message(self, thread_id: int, role: str, content_masked: str, author: str = "") -> None:
         await self.db.execute(
-            "INSERT INTO messages(thread_id, role, content_masked, created_at) VALUES (?,?,?,?)",
-            (thread_id, role, content_masked, time.time()),
+            "INSERT INTO messages(thread_id, role, content_masked, created_at, author_hash) VALUES (?,?,?,?,?)",
+            (thread_id, role, content_masked, time.time(), author),
         )
         await self.db.commit()
 
@@ -212,3 +233,55 @@ class Store:
             "UPDATE spam_flags SET action = trim(action || ' ' || ?) WHERE message_id=?", (action, message_id)
         )
         await self.db.commit()
+
+    # privacy: opt-out, deletion, retention ---------------------------------
+    async def opted_out(self) -> set[str]:
+        async with self.db.execute("SELECT author_hash FROM opt_outs") as cur:
+            return {r[0] for r in await cur.fetchall()}
+
+    async def set_opt_out(self, author: str, opted_out: bool) -> None:
+        if opted_out:
+            await self.db.execute("INSERT OR IGNORE INTO opt_outs(author_hash, created_at) VALUES (?,?)",
+                                  (author, time.time()))
+        else:
+            await self.db.execute("DELETE FROM opt_outs WHERE author_hash=?", (author,))
+        await self.db.commit()
+
+    async def forget(self, author: str) -> dict[str, int]:
+        """Delete what we hold about one person (by hash). Threads they started lose their whole stored history,
+        because the bot's replies there restate their question. Moderation records (score + reasons, no message
+        text) are kept until the moderation retention window, like any other spam flag."""
+        db = self.db
+        started = "SELECT thread_id FROM threads WHERE author_hash=?"
+        cur = await db.execute(f"DELETE FROM messages WHERE author_hash=? OR thread_id IN ({started})", (author, author))
+        messages = cur.rowcount
+        cur = await db.execute(
+            "UPDATE threads SET problem_summary='', escalate_reason='' WHERE author_hash=?", (author,))
+        threads = cur.rowcount
+        cur = await db.execute(
+            "DELETE FROM memory_proposals WHERE proposed_by_hash=? AND status!='approved'", (author,))
+        proposals = cur.rowcount
+        # approved entries are staff-reviewed facts that live in memory/*.md; only drop the link to the person
+        await db.execute("UPDATE memory_proposals SET proposed_by_hash='' WHERE proposed_by_hash=?", (author,))
+        await db.commit()
+        return {"messages": messages, "threads": threads, "proposals": proposals}
+
+    async def purge(self, messages_days: int, moderation_days: int, now: float | None = None) -> dict[str, int]:
+        """Retention: drop stored message text and AI summaries after `messages_days`, spam flags after
+        `moderation_days`. Usage rows hold no content and are kept for cost tracking."""
+        now = now or time.time()
+        msg_cut, mod_cut = now - messages_days * DAY, now - moderation_days * DAY
+        db = self.db
+        cur = await db.execute("DELETE FROM messages WHERE created_at<?", (msg_cut,))
+        messages = cur.rowcount
+        cur = await db.execute(
+            "UPDATE threads SET problem_summary='', escalate_reason='' WHERE created_at<? "
+            "AND (problem_summary!='' OR escalate_reason!='')", (msg_cut,))
+        threads = cur.rowcount
+        cur = await db.execute(
+            "DELETE FROM memory_proposals WHERE status!='approved' AND created_at<?", (msg_cut,))
+        proposals = cur.rowcount
+        cur = await db.execute("DELETE FROM spam_flags WHERE created_at<?", (mod_cut,))
+        flags = cur.rowcount
+        await db.commit()
+        return {"messages": messages, "threads": threads, "proposals": proposals, "spam_flags": flags}
