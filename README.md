@@ -101,6 +101,13 @@ Discord asks about this when you enable the Message Content intent. The answers 
   LUKS-encrypted disk or the cloud provider's encrypted block storage. The app doesn't encrypt the SQLite file
   itself.
 
+## Terms and privacy
+
+- [Terms of Service](docs/legal/terms-of-service.md)
+- [Privacy Policy](docs/legal/privacy-policy.md)
+
+These pages are what the Discord Developer Portal links to. Keep them in step with "Data handling" above.
+
 ## Notes and limits
 
 - **Memory history (Docker):** the container mounts `./memory` but not the repo's `.git`, so the in-container
