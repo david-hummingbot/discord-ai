@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from discord_ai.bot import load_knowledge
 from discord_ai.agent import Agent
 from discord_ai.market import MarketTools
 from discord_ai.config import load_settings
@@ -38,7 +39,7 @@ async def run(args) -> int:
     llm = OpenRouterLLM(s.openrouter_api_key, model, [], s.models.provider)
     market = MarketTools(s.market, llm, s.models.cheap_model)
     agent = Agent(llm, s.packs_dir, s.prompt_path, s.link_allowlist, s.limits.max_tool_rounds,
-                  market=market, staff_label=s.staff_label)
+                  market=market, staff_label=s.staff_label, knowledge=load_knowledge(s))
     memory = MemoryStore(s.memory_dir, s.link_allowlist)
     cases = yaml.safe_load(Path(args.cases).read_text())
     if args.only:

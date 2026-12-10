@@ -51,6 +51,12 @@ spam:                           # see src/discord_ai/spam.py for the rules and t
   new_account_days: 7
   allowed_bot_ids: []           # app bots allowed to post in the forums without being flagged
 
+knowledge:                      # hybrid search index (python -m discord_ai.kb build); missing file = MVP search_docs
+  enabled: true
+  db_path: data/kb.sqlite
+  archive_enabled: false        # Discord Q&A cards: keep false until the archive is announced + privacy policy updated
+  results: 6
+
 retention:                      # what we tell Discord in the Message Content intent review; purged at start + nightly
   messages_days: 30             # stored message text + AI thread summaries
   moderation_days: 90           # spam flags (score, reasons, actions; no message text)

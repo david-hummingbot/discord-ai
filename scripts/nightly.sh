@@ -29,3 +29,10 @@ rm -rf packs/out.old
 [ -d packs/out ] && mv packs/out packs/out.old
 mv "$tmp" packs/out
 rm -rf packs/out.old
+
+# Knowledge index: refresh both docs repos and rebuild data/kb.sqlite. Discord cards (data/kb/cards.jsonl) are kept
+# from the last `python -m discord_ai.kb discord` run; unchanged chunks reuse their embeddings, so this is quick.
+# Never fatal: the bot keeps the previous index if it fails.
+if [ "${KB_REBUILD:-1}" = "1" ] && python3 -c "import fastembed, sqlite_vec" 2>/dev/null; then
+  python3 -m discord_ai.kb sync && python3 -m discord_ai.kb build || echo "knowledge index rebuild failed; keeping the old one" >&2
+fi

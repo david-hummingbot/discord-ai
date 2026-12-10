@@ -10,6 +10,7 @@ import yaml
 from dotenv import load_dotenv
 
 from .market import MarketConfig
+from .kb.tools import KnowledgeConfig
 from .spam import SpamConfig
 
 
@@ -56,6 +57,7 @@ class Settings:
     spam: SpamConfig = field(default_factory=SpamConfig)
     market: MarketConfig = field(default_factory=MarketConfig)
     retention: Retention = field(default_factory=Retention)
+    knowledge: KnowledgeConfig = field(default_factory=KnowledgeConfig)
     chat_channels: dict[int, str] = field(default_factory=dict)  # text channel id -> pack name (or "general")
     staff_label: str = "@hummingbot-admin"   # how the verified team role is named to users and the model
     team_names: list[str] = field(default_factory=list)  # seed list of real team display names (lookalike check)
@@ -66,6 +68,13 @@ class Settings:
     @property
     def pack_names(self) -> list[str]:
         return sorted(set(self.forums.values()) | set(self.chat_channels.values()))
+
+
+def _knowledge(raw: dict, base: Path) -> KnowledgeConfig:
+    cfg = KnowledgeConfig(**raw)
+    path = Path(cfg.db_path)
+    cfg.db_path = str(path if path.is_absolute() else base / path)
+    return cfg
 
 
 def load_settings(path: str | Path = "config.yaml", base_dir: Path | None = None) -> Settings:
@@ -96,6 +105,7 @@ def load_settings(path: str | Path = "config.yaml", base_dir: Path | None = None
         spam=SpamConfig(**raw.get("spam", {})),
         market=MarketConfig(**raw.get("market", {})),
         retention=Retention(**(raw.get("retention") or {})),
+        knowledge=_knowledge(raw.get("knowledge") or {}, base),
         chat_channels={int(k): str(v) for k, v in (raw.get("chat_channels") or {}).items()},
         staff_label=str(raw.get("staff_label", "@hummingbot-admin")),
         team_names=[str(n) for n in raw.get("team_names", [])],

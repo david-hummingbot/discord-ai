@@ -8,7 +8,7 @@ services:
       SOURCES_DIR: /app/sources
     volumes:
       - ./config.yaml:/app/config.yaml:ro
-      - ./data:/app/data          # SQLite: must sit on an encrypted volume (README, "Data handling")
+      - ./data:/app/data          # SQLite + knowledge index + model cache: must sit on an encrypted volume (README, "Data handling")
       - ./memory:/app/memory      # approved memory entries (git-tracked in this repo)
       - sources:/app/sources      # cloned docs/source repos
       - packs:/app/packs/out

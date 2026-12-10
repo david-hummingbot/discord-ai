@@ -57,9 +57,10 @@ class Reply:
 
 class Agent:
     def __init__(self, llm: LLM, packs_dir: Path, prompt_path: Path, link_allowlist: list[str], max_tool_rounds: int = 4,
-                 market=None, staff_label: str = "Hummingbot team"):
+                 market=None, staff_label: str = "Hummingbot team", knowledge=None):
         self.llm = llm
         self.market = market  # MarketTools or None
+        self.knowledge = knowledge  # kb.tools.KnowledgeTools or None (then the MVP search_docs corpus is used)
         self.staff_label = staff_label
         self.packs_dir = packs_dir
         self.prompt_path = prompt_path
@@ -70,6 +71,8 @@ class Agent:
     def reload(self) -> None:
         self.rules = self.prompt_path.read_text()
         self.docs = DocsIndex(self.packs_dir)
+        if self.knowledge is not None:
+            self.knowledge.reload()
         self.packs: dict[str, str] = {p.stem: p.read_text() for p in self.packs_dir.glob("*.md")}
 
     def system_blocks(self, pack: str, memory_text: str, mode: str = "forum") -> list[str]:
@@ -106,7 +109,8 @@ class Agent:
 
     def _url_ok(self, url: str) -> bool:
         market_sources = self.market.cfg.source_allowlist if self.market else []
-        return self.docs.known_url(url) or link_allowed(url, self.link_allowlist) or link_allowed(url, market_sources)
+        kb_ok = self.knowledge is not None and self.knowledge.known_url(url)
+        return kb_ok or self.docs.known_url(url) or link_allowed(url, self.link_allowlist) or link_allowed(url, market_sources)
 
     def _to_reply(self, args: dict) -> Reply:
         """Everything the model returns is treated as untrusted before it is posted."""
@@ -159,7 +163,9 @@ class Agent:
         usage: list[dict] = []
         tools_used: list[str] = []
         market_names = self.market.names if self.market else set()
-        tools = [*TOOL_SPECS, *(self.market.specs if self.market else []), REPLY_TOOL]
+        kb_names = self.knowledge.names if self.knowledge else set()
+        doc_specs = self.knowledge.specs if self.knowledge else TOOL_SPECS
+        tools = [*doc_specs, *(self.market.specs if self.market else []), REPLY_TOOL]
         for round_ in range(self.max_tool_rounds + 1):
             last = round_ == self.max_tool_rounds
             choice = {"type": "function", "function": {"name": "reply"}} if last else "auto"
@@ -181,6 +187,9 @@ class Agent:
                 if call.name == "reply":
                     final = self._to_reply(args)
                     result = "posted"
+                elif call.name in kb_names:
+                    tools_used.append(f"{call.name}({json.dumps(args)[:120]})")
+                    result = await self.knowledge.call(call.name, args)
                 elif call.name in market_names:
                     tools_used.append(f"{call.name}({json.dumps(args)[:120]})")
                     result, tool_usage = await self.market.call(call.name, args)

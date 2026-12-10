@@ -1,7 +1,14 @@
-.PHONY: install packs packs-local test eval run up down logs
+.PHONY: install packs packs-local kb kb-cards test eval run up down logs
 
 install:
-	uv sync
+	uv sync --extra kb
+
+kb:               ## refresh both docs repos and rebuild data/kb.sqlite (reuses embeddings)
+	uv run python -m discord_ai.kb sync
+	uv run python -m discord_ai.kb build
+
+kb-cards:         ## make kb-cards EXPORT=<dir of DiscordChatExporter JSON>, then make kb
+	uv run python -m discord_ai.kb discord --export $(EXPORT)
 
 packs:            ## clone/pull source repos into ./sources and build packs/out
 	uv run bash scripts/nightly.sh

@@ -62,6 +62,42 @@ forum post ──► mask secrets ──► agent: rules + pack + memory + threa
 - `#bot-memory`: approve, edit or reject drafted entries. Entries past their review date are listed there nightly.
 - Packs rebuild nightly at 03:00 UTC (`scripts/nightly.sh`) and at container start.
 
+## Knowledge index
+
+`data/kb.sqlite` is one hybrid search index over:
+- hummingbot.org (repo `hummingbot-site`): docs, release notes and blog
+- condor.hummingbot.org (repo `condor-docs`, plus its generated API reference from `llms-full.txt`)
+- Q&A cards from Discord history
+
+Search uses SQLite FTS5 for exact error strings and config keys, plus `sqlite-vec` embeddings from a local
+`BAAI/bge-small-en-v1.5` model (through `fastembed`, no API) for paraphrases. The two are merged by reciprocal rank
+fusion. Docs outrank archive cards, and cards from before 2024 are marked `stale` and down-weighted. When the file
+exists, the agent gets `search_knowledge` and `read_doc(url)` in place of the MVP's `search_docs`.
+
+```bash
+uv sync --extra kb
+uv run python -m discord_ai.kb sync                       # clone/update both docs repos into data/kb-sources
+uv run python -m discord_ai.kb discord --export <dir>     # DiscordChatExporter JSON -> data/kb/cards.jsonl
+uv run python -m discord_ai.kb build                      # -> data/kb.sqlite (first build embeds everything: ~10 min)
+uv run python -m discord_ai.kb search "gateway passphrase mismatch" --show
+```
+
+The nightly job re-syncs the docs and rebuilds the index. Unchanged chunks keep their embeddings, so the rebuild
+takes seconds.
+
+**Discord cards** (`kb/discord_export.py`) are extractive, with no LLM involved:
+- A card is a member's question plus the answers from people with a team role (`hummingbot-admin`,
+  `hummingbot-foundation`).
+- Community answers are never used, so a planted "fix" can't become knowledge.
+- Trust `A` means the asker confirmed it worked. Threads where the asker says it still fails are dropped.
+- Names become `asker` / `team`, mentions and IDs are stripped, and secrets are masked. Message IDs are kept so a
+  card can be removed when its source is deleted.
+- People who used `/forget-me` are excluded. That needs `HASH_SALT` and the bot's database.
+
+**Cards stay out of answers** until `knowledge.archive_enabled: true`. Turn that on only after the archive has been
+announced in the server and the privacy policy has been updated (section 7). The raw export must be deleted within
+30 days of building the cards.
+
 ## Conversation modes and who is legit
 
 - **Forums:** support threads with tags, buttons and escalation.

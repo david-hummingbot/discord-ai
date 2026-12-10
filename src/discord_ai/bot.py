@@ -52,6 +52,21 @@ REMOVED_NOTICE = (
 )
 
 
+def load_knowledge(settings: Settings):
+    """KnowledgeTools over data/kb.sqlite, or None (the agent then uses the MVP search_docs corpus)."""
+    cfg = settings.knowledge
+    path = Path(cfg.db_path)
+    if not cfg.enabled or not path.exists():
+        log.info("knowledge index not loaded (enabled=%s, %s exists=%s)", cfg.enabled, path, path.exists())
+        return None
+    from .kb.index import KnowledgeIndex, try_embedder
+    from .kb.tools import KnowledgeTools
+
+    index = KnowledgeIndex(path, try_embedder(cfg.embed_model))
+    log.info("knowledge index loaded: %s", index.stats())
+    return KnowledgeTools(index, cfg)
+
+
 def split_message(text: str, limit: int = MAX_MSG) -> list[str]:
     """Split on paragraph, then line, then hard boundaries; keep ``` fences balanced per chunk."""
     chunks: list[str] = []
@@ -128,7 +143,7 @@ class SupportBot(discord.Client):
         self.market = MarketTools(settings.market, self.llm, settings.models.cheap_model)
         self.agent = Agent(
             self.llm, settings.packs_dir, settings.prompt_path, settings.link_allowlist, settings.limits.max_tool_rounds,
-            market=self.market, staff_label=settings.staff_label,
+            market=self.market, staff_label=settings.staff_label, knowledge=load_knowledge(settings),
         )
         self.memory = MemoryStore(
             settings.memory_dir, settings.link_allowlist, settings.limits.memory_max_tokens,
